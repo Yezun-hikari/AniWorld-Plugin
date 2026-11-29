@@ -1,155 +1,194 @@
-import logging
-import os
+"""AniWorld Downloader progress for Pixoo Hub.
+
+Shows the series title, episode, queue position and ffmpeg progress of the
+download that is currently running. When nothing is being downloaded, the
+screen is released.
+"""
+
+from __future__ import annotations
+
 import re
 import time
+from typing import Optional
+
 import requests
-from app.plugin_api import PixooPluginBase
 
-logger = logging.getLogger(__name__)
+from pixoohub.sdk import ActionResult, Plugin, text_width, wrap
 
-class AniWorldPlugin(PixooPluginBase):
+AMBER = (255, 180, 0)
+CYAN = (0, 255, 255)
+GREY = (150, 150, 150)
+WHITE = (255, 255, 255)
+RED = (255, 70, 50)
+TRACK = (40, 40, 40)
+GREEN = (0, 255, 100)
+
+# ffmpeg needs a moment to report; a running item without ffmpeg activity for
+# this many polls is not shown yet (resolving the stream, skipping existing files).
+CONFIRM_POLLS = 2
+
+
+class DownloaderError(Exception):
+    pass
+
+
+def episode_code(item: dict) -> str:
+    url = item.get("current_url") or ""
+    s = re.search(r"staffel-(\d+)", url)
+    e = re.search(r"episode-(\d+)", url)
+    if s and e:
+        return f"S{s.group(1).zfill(2)}E{e.group(1).zfill(3)}"
+    if "/filme/" in url or re.search(r"film-(\d+)", url):
+        m = re.search(r"film-(\d+)", url)
+        return f"FILM {m.group(1)}" if m else "FILM"
+    return f"EPISODE {str(item.get('current_episode') or 0).zfill(3)}"
+
+
+def title_lines(title: str, width: int = 60):
+    """At most two lines; a cut-off second line ends in '...'."""
+    lines = wrap(title, width)
+    if len(lines) <= 2:
+        return lines
+    second = lines[1]
+    while second and text_width(second + "...") > width:
+        second = second[:-1]
+    return [lines[0], second.rstrip() + "..."]
+
+
+class AniWorld(Plugin):
+    interval = 3.0
+
     def setup(self):
-        self.base_url = self.config.get("base_url", "http://jellyfin:8080")
-        self.api_key = self.config.get("api_key", "")
-        self.update_interval = int(self.config.get("update_interval", 3))
-        
+        self.base_url = self.cfg("base_url", "http://localhost:8080").rstrip("/")
         self.session = requests.Session()
-        if self.api_key:
-            self.session.headers.update({"X-API-Key": self.api_key})
-        
-        self.last_drawn_state = None
-        self.real_download_confirmed = False
-        self.current_episode_id = None
-        self.episode_streak = 0
-        self.REQUIRED_STREAK = 3
-        
-        # Simulated Pixoo for rendering
-        self.pixoo = self.get_pixoo_instance()
+        self.session.headers["User-Agent"] = "PixooHub-AniWorld/2"
+        if self.cfg("api_key"):
+            self.session.headers["X-API-Key"] = self.cfg("api_key")
 
-    def get_downloader_data(self):
+        self.active_polls = 0
+        self.last_seen_active = 0.0
+        self.last_frame: Optional[bytes] = None
+        self.showing = False
+
+    # ------------------------------------------------------------------ api
+    def fetch(self, base_url: Optional[str] = None, session: Optional[requests.Session] = None) -> dict:
+        base = (base_url or self.base_url).rstrip("/")
+        s = session or self.session
         try:
-            response = self.session.get(f"{self.base_url}/api/queue", timeout=5)
-            if response.status_code == 401:
-                logger.error("API Key ist ungültig oder fehlt.")
-                return None
-            return response.json() if response.status_code == 200 else None
-        except Exception as e:
-            logger.error(f"Fehler beim Abrufen der Downloader-Daten: {e}")
-            return None
+            # status/limit make newer versions return only the running row;
+            # older ones ignore them and return the whole queue
+            r = s.get(f"{base}/api/queue", params={"status": "running", "limit": 1}, timeout=5)
+        except requests.RequestException as e:
+            raise DownloaderError(f"AniWorld Downloader unter {base} nicht erreichbar ({e.__class__.__name__}).") from e
+        if r.status_code in (401, 403):
+            raise DownloaderError("Der API-Key fehlt oder ist ungültig.")
+        if r.status_code == 404:
+            raise DownloaderError(f"Unter {base} gibt es keine AniWorld-Downloader-API.")
+        if not r.ok:
+            raise DownloaderError(f"Der Downloader antwortet mit HTTP {r.status_code}.")
+        try:
+            return r.json()
+        except ValueError as e:
+            raise DownloaderError("Die Antwort ist kein JSON – stimmt die Adresse?") from e
 
-    def format_episode_string(self, active_item):
-        url = active_item.get('current_url', '')
-        s_match = re.search(r'staffel-(\d+)', url)
-        e_match = re.search(r'episode-(\d+)', url)
-        if s_match and e_match:
-            s = s_match.group(1).zfill(2)
-            e = e_match.group(1).zfill(3)
-            return f"S{s}E{e}"
-        curr_ep = str(active_item.get('current_episode', 0)).zfill(3)
-        return f"Episode {curr_ep}"
+    @staticmethod
+    def running_item(data: dict) -> Optional[dict]:
+        return next((i for i in data.get("items") or [] if i.get("status") == "running"), None)
 
-    def get_text_width(self, text):
-        return len(text) * 4
+    # ----------------------------------------------------------------- loop
+    def tick(self):
+        interval = max(2, self.cfg("update_interval", 3, int))
+        now = time.time()
+        try:
+            data = self.fetch()
+        except DownloaderError as e:
+            self._hide(str(e), "warn")
+            return max(interval, 15)
 
-    def wrap_text(self, text, max_width=60):
-        words = text.split(' ')
-        lines = ["", ""]
-        while words and self.get_text_width((lines[0] + " " + words[0]).strip()) <= max_width:
-            lines[0] = (lines[0] + " " + words.pop(0)).strip()
-        if not lines[0] and words:
-            chars = max_width // 4
-            lines[0] = words[0][:chars]
-            words[0] = words[0][chars:]
-        if not words: return [lines[0]]
-        while words and self.get_text_width((lines[1] + " " + words[0]).strip()) <= max_width:
-            lines[1] = (lines[1] + " " + words.pop(0)).strip()
-        if words:
-            if not lines[1]: lines[1] = words[0]
-            while self.get_text_width(lines[1] + "...") > max_width and len(lines[1]) > 0:
-                lines[1] = lines[1][:-1]
-            lines[1] = (lines[1].strip() + "...")
-        return [l for l in lines if l]
+        item = self.running_item(data)
+        progress = data.get("ffmpeg_progress") or {}
+        captcha = bool(item and item.get("captcha_url"))
+        # 'active' only exists in newer versions; there a running item without
+        # ffmpeg activity is still resolving the stream
+        active = bool(item) and (progress.get("active", True) or captcha)
 
-    def update_display(self, data):
-        if not data or 'items' not in data:
-            self.last_drawn_state = None
-            return False
-
-        active_item = next((item for item in data['items'] if item['status'] == "running"), None)
-        if active_item:
-            title = active_item.get('title', 'Download')
-            title_lines = self.wrap_text(title, 60)
-            ep_code = self.format_episode_string(active_item)
-            prog_info = f"Ep {active_item.get('current_episode')}/{active_item.get('total_episodes')}"
-            
-            ffmpeg_data = data.get('ffmpeg_progress', {})
-            percent = float(ffmpeg_data.get('percent', 0.0))
-            bandwidth = ffmpeg_data.get('bandwidth', '0.0 MB/s')
-
-            current_state = (title, ep_code, int(percent), bandwidth)
-            if self.last_drawn_state == current_state:
-                return True
-
-            self.last_drawn_state = current_state
-            
-            self.pixoo.fill((0, 0, 0))
-            self.pixoo.draw_text(title_lines[0], (2, 2), (255, 180, 0))
-            if len(title_lines) > 1:
-                self.pixoo.draw_text(title_lines[1], (2, 10), (255, 180, 0))
-
-            self.pixoo.draw_text(ep_code, (2, 22), (0, 255, 255))
-            self.pixoo.draw_text(prog_info, (2, 34), (150, 150, 150))
-            self.pixoo.draw_text(f"{int(percent)}%", (2, 46), (255, 255, 255))
-
-            bw_x = 62 - (len(bandwidth) * 4)
-            self.pixoo.draw_text(bandwidth, (bw_x, 46), (255, 255, 255))
-
-            for y in range(54, 57):
-                self.pixoo.draw_line((2, y), (61, y), (40, 40, 40))
-
-            bar_width = int((percent / 100) * 59)
-            if bar_width > 0:
-                for y in range(54, 57):
-                    self.pixoo.draw_line((2, y), (2 + bar_width, y), (0, 255, 100))
-
-            self.pixoo.push()
-            return True
+        if active:
+            self.active_polls += 1
+            self.last_seen_active = now
+            if self.active_polls >= CONFIRM_POLLS or self.showing:
+                self._draw(item, progress, captcha)
+            else:
+                self.status(f"Startet: {item.get('title', '')} …")
         else:
-            self.last_drawn_state = None
-            return False
+            self.active_polls = 0
+            hold = self.cfg("hold_seconds", 20, float)
+            if self.showing and item and now - self.last_seen_active < hold:
+                self.status("Wartet auf die nächste Folge …")
+            else:
+                self._hide("Gerade läuft kein Download.")
+        return interval
 
-    def loop(self):
-        while True:
-            try:
-                data = self.get_downloader_data()
-                active_item = None
-                if data and 'items' in data:
-                    active_item = next((item for item in data['items'] if item['status'] == "running"), None)
+    def _hide(self, why: str, level: str = "info") -> None:
+        if self.showing:
+            self.release()
+            self.showing = False
+            self.last_frame = None
+        self.active_polls = 0
+        self.status(why, level)
 
-                if active_item:
-                    title = active_item.get('title', 'Download')
-                    ep_code = self.format_episode_string(active_item)
-                    item_id = f"{title}_{ep_code}"
+    # ------------------------------------------------------------- drawing
+    def render(self, item: dict, progress: dict, captcha: bool = False):
+        img = self.canvas()
+        title = item.get("title") or "Download"
+        lines = title_lines(title)
+        self.text(img, lines[0], (2, 2), AMBER)
+        if len(lines) > 1:
+            self.text(img, lines[1], (2, 10), AMBER)
 
-                    if self.current_episode_id != item_id:
-                        self.current_episode_id = item_id
-                        self.episode_streak = 1
-                    else:
-                        self.episode_streak += 1
+        self.text(img, episode_code(item), (2, 22), CYAN)
+        cur, total = item.get("current_episode"), item.get("total_episodes")
+        if cur is not None and total:
+            self.text(img, f"EP {cur}/{total}", (2, 34), GREY)
 
-                    if self.episode_streak >= self.REQUIRED_STREAK:
-                        self.real_download_confirmed = True
+        if captcha:
+            self.text(img, "Captcha lösen", (2, 46), RED)
+            return img
 
-                    if self.real_download_confirmed:
-                        self.update_display(data)
-                else:
-                    self.current_episode_id = None
-                    self.episode_streak = 0
-                    if self.real_download_confirmed:
-                        self.release_screen()
-                        self.real_download_confirmed = False
-                        self.update_display(None)
-            except Exception as e:
-                logger.error(f"Plugin error: {e}")
-                
-            time.sleep(self.update_interval)
+        percent = max(0.0, min(100.0, float(progress.get("percent") or 0.0)))
+        self.text(img, f"{int(percent)}%", (2, 46), WHITE)
+        bandwidth = (progress.get("bandwidth") or "").strip()
+        if bandwidth:
+            self.text(img, bandwidth, (62 - text_width(bandwidth), 46), WHITE)
+
+        px = img.load()
+        filled = int(percent / 100 * 60)
+        for y in range(54, 57):
+            for x in range(2, 62):
+                px[x, y] = GREEN if x - 2 < filled else TRACK
+        return img
+
+    def _draw(self, item: dict, progress: dict, captcha: bool) -> None:
+        img = self.render(item, progress, captcha)
+        data = img.tobytes()
+        if data != self.last_frame or not self.showing:
+            self.show(img)
+            self.last_frame = data
+            self.showing = True
+        pct = "Captcha wartet" if captcha else f"{int(float(progress.get('percent') or 0))}%"
+        self.status(f"{item.get('title', '')} · {episode_code(item)} · {pct}")
+
+    # -------------------------------------------------------------- actions
+    def on_action(self, name, values):
+        if name != "check":
+            return super().on_action(name, values)
+        s = requests.Session()
+        if values.get("api_key"):
+            s.headers["X-API-Key"] = values["api_key"]
+        try:
+            data = self.fetch(values.get("base_url") or self.base_url, s)
+        except DownloaderError as e:
+            return ActionResult(str(e), ok=False)
+        item = self.running_item(data)
+        if item:
+            return ActionResult(f"Verbindung klappt. Läuft gerade: {item.get('title')} ({episode_code(item)}).")
+        return ActionResult("Verbindung klappt. Gerade läuft kein Download.")

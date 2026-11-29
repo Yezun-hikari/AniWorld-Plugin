@@ -1,37 +1,33 @@
 {
+    "id": "aniworld",
     "name": "AniWorld Downloader",
-    "description": "Displays current download status from AniWorld Downloader.",
-    "version": "1.1.0",
+    "description": "Zeigt Titel, Folge und Fortschritt des Downloads, der gerade im AniWorld Downloader läuft.",
+    "version": "2.0.0",
     "author": "Tim",
     "entry": "plugin.py",
-    "settings_schema": [
+    "hub_api": 2,
+    "settings": [
+        { "type": "header", "label": "Verbindung" },
         {
-            "type": "header",
-            "label": "API Configuration"
-        },
-        {
-            "name": "base_url",
-            "label": "Base URL",
-            "type": "text",
+            "name": "base_url", "label": "Adresse des AniWorld Downloaders", "type": "text",
             "default": "http://localhost:8080",
-            "info": "The URL of your AniWorld Downloader instance"
+            "info": "Läuft der Hub in Docker, ist localhost der Hub-Container selbst – dann die IP des Rechners oder den Containernamen eintragen (z. B. http://aniworld:8080)."
         },
         {
-            "name": "api_key",
-            "label": "API Key",
-            "type": "password",
-            "info": "Your AniWorld Downloader API key"
+            "name": "api_key", "label": "API-Key", "type": "password",
+            "info": "Im AniWorld Downloader unter API-Keys anlegen. Ein Key mit Leserechten (read) reicht."
+        },
+        { "name": "check", "label": "Verbindung testen", "type": "action" },
+
+        { "type": "header", "label": "Anzeige" },
+        {
+            "name": "update_interval", "label": "Abfragen alle (Sekunden)", "type": "number",
+            "default": 3, "min": 2, "max": 60
         },
         {
-            "type": "header",
-            "label": "Plugin Options"
-        },
-        {
-            "name": "update_interval",
-            "label": "Update Interval (seconds)",
-            "type": "number",
-            "default": 3,
-            "info": "Time in seconds between updates"
+            "name": "hold_seconds", "label": "Zwischen zwei Folgen weiter anzeigen (Sekunden)", "type": "number",
+            "default": 20, "min": 0, "max": 300,
+            "info": "Zwischen zwei Folgen sucht der Downloader kurz den nächsten Stream. Damit das Display dabei nicht ständig an- und ausgeht, bleibt die Anzeige so lange stehen."
         }
     ]
 }
